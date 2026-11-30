@@ -238,13 +238,16 @@ def _pick(sessions, req):
 
 def _to_activity(s):
     """Map a PlaybackSession onto the browser-bridge payload shape (service=silo)."""
-    series = s.get("series_name")
+    # Silo's PlaybackSession calls it series_title; for an episode, media_title is
+    # the episode's own title (never use it as the series name: "New Blood" ->
+    # TMDB "Dexter: New Blood" instead of Chicago P.D.).
+    series = s.get("series_title") or s.get("series_name")
     mtype = (s.get("media_type") or "").lower()
     if series or mtype == "episode":
-        title = series or s.get("media_title") or "Silo"
+        title = series or "Silo"
         se, ep = s.get("season_number"), s.get("episode_number")
         marker = f"S{se} E{ep}" if se is not None and ep is not None else ""
-        name = s.get("episode_name") or (s.get("media_title") if series else "")
+        name = s.get("episode_name") or s.get("media_title") or ""
         subtitle = f"{marker} - {name}".strip(" -")
     else:
         title = s.get("media_title") or "Silo"
