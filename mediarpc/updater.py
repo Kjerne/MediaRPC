@@ -8,10 +8,16 @@
   (same path and name, so .env / silage_auth.json next to it and the Start-with-
   Windows entry keep working) and starts it again.
 * Running from source: just open the release page.
+* 1.x -> 2.x (the C++/Qt rewrite, shipped as an installer, not a single exe):
+  download MediaRPC-<ver>-setup.exe (same GitHub SHA-256 check), copy this copy's
+  settings to %APPDATA%\\MediaRPC (where the installed 2.x reads them), drop this
+  exe's Start-with-Windows entry (the installer adds its own when ticked), run the
+  installer visibly and quit. Anything missing or failing opens the release page.
 """
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,6 +72,30 @@ def pick_asset(release):
     return None
 
 
+def is_major_upgrade(remote, local=VERSION):
+    """True for 1.x -> 2.x and later: the C++ rewrite ships as an installer."""
+    r, l = parse_version(remote), parse_version(local)
+    return bool(r and l and r[0] >= 2 and r[0] > l[0])
+
+
+def pick_setup(release):
+    """The MediaRPC-<ver>-setup.exe asset of a 2.x release, like pick_asset."""
+    ver = parse_version(release.get("tag_name"))
+    if ver is None:
+        return None
+    expected = "MediaRPC-" + ".".join(str(n) for n in ver) + "-setup.exe"
+    for a in release.get("assets") or []:
+        if not isinstance(a, dict) or a.get("name") != expected:
+            continue
+        digest = str(a.get("digest") or "")
+        sha = digest[7:].lower() if digest.startswith("sha256:") else ""
+        url = str(a.get("browser_download_url") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", sha) or not url.startswith("https://github.com/"):
+            return None
+        return {"name": expected, "url": url, "size": int(a.get("size") or 0), "sha256": sha}
+    return None
+
+
 def _headers():
     return {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"}
@@ -104,7 +134,11 @@ def check(manual=False):
               "url": page if page.startswith(f"https://github.com/{REPO}/") else RELEASES_PAGE}
     rt.log(f"[Update] v{ver} available (running v{VERSION})")
     tray.refresh_menu()
-    tray.notify(f"MediaRPC v{ver} is available. Use \"Install update\" in the tray menu.")
+    if is_major_upgrade(tag):
+        tray.notify(f"MediaRPC {ver} is here: a rewritten app that is faster and lighter, with a Now Playing "
+                    "panel. Use \"Install update\" in the tray menu; your settings carry over.")
+    else:
+        tray.notify(f"MediaRPC v{ver} is available. Use \"Install update\" in the tray menu.")
 
 
 def check_loop():
@@ -120,56 +154,140 @@ def check_loop():
             time.sleep(10)
 
 
+def _pick(release):
+    """(asset, is_setup) for this release: the 2.x installer or the 1.x exe."""
+    if is_major_upgrade(release.get("tag_name")):
+        return pick_setup(release), True
+    return pick_asset(release), False
+
+
 def can_install():
-    return getattr(sys, "frozen", False) and latest is not None and pick_asset(latest["raw"]) is not None
+    return getattr(sys, "frozen", False) and latest is not None and _pick(latest["raw"])[0] is not None
+
+
+def _download(asset):
+    """Download and SHA-256-check an asset into %TEMP%\\MediaRPC-update. Path, or None
+    after telling the user (and opening the release page where that helps)."""
+    from . import tray
+    if asset["size"] > MAX_DOWNLOAD:
+        tray.notify("The update download is unexpectedly large; not installing.")
+        return None
+    tray.notify(f"Downloading MediaRPC v{latest['version']}...")
+    folder = os.path.join(tempfile.gettempdir(), "MediaRPC-update")
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(folder, asset["name"])
+    h = hashlib.sha256()
+    size = 0
+    with rt.http.get(asset["url"], headers={"User-Agent": USER_AGENT}, stream=True, timeout=60) as r:
+        host = (r.url.split("/")[2] if "://" in r.url else "").lower()
+        if r.status_code != 200 or not any(host == d or host.endswith("." + d) for d in DOWNLOAD_HOSTS):
+            tray.notify("The update download failed; opening the release page.")
+            webbrowser.open(latest["url"])
+            return None
+        with open(target, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                size += len(chunk)
+                if size > MAX_DOWNLOAD:
+                    raise IOError("download too large")
+                h.update(chunk)
+                f.write(chunk)
+    if h.hexdigest() != asset["sha256"]:
+        os.remove(target)
+        tray.notify("The update doesn't match GitHub's published checksum; not installing.")
+        return None
+    return target
 
 
 def install():
     """Download, verify and swap in the latest release. Runs on its own thread."""
     global installing
-    from . import tray
     with _lock:
         if installing or latest is None:
             return
         installing = True
     try:
-        if not can_install():
+        asset, is_setup = _pick(latest["raw"])
+        if not getattr(sys, "frozen", False) or asset is None:
             webbrowser.open(latest["url"])
             return
-        asset = pick_asset(latest["raw"])
-        if asset["size"] > MAX_DOWNLOAD:
-            tray.notify("The update download is unexpectedly large; not installing.")
+        target = _download(asset)
+        if not target:
             return
-        tray.notify(f"Downloading MediaRPC v{latest['version']}...")
-        folder = os.path.join(tempfile.gettempdir(), "MediaRPC-update")
-        os.makedirs(folder, exist_ok=True)
-        target = os.path.join(folder, asset["name"])
-        h = hashlib.sha256()
-        size = 0
-        with rt.http.get(asset["url"], headers={"User-Agent": USER_AGENT}, stream=True, timeout=60) as r:
-            host = (r.url.split("/")[2] if "://" in r.url else "").lower()
-            if r.status_code != 200 or not any(host == d or host.endswith("." + d) for d in DOWNLOAD_HOSTS):
-                tray.notify("The update download failed; opening the release page.")
-                webbrowser.open(latest["url"])
-                return
-            with open(target, "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    size += len(chunk)
-                    if size > MAX_DOWNLOAD:
-                        raise IOError("download too large")
-                    h.update(chunk)
-                    f.write(chunk)
-        if h.hexdigest() != asset["sha256"]:
-            os.remove(target)
-            tray.notify("The update doesn't match GitHub's published checksum; not installing.")
-            return
-        _swap_and_restart(target)
+        if is_setup:
+            _hand_over_to_setup(target)
+        else:
+            _swap_and_restart(target)
     except Exception as e:
         rt.log(f"[Update] install failed: {e}")
         tray.notify("Update failed; opening the release page.")
         webbrowser.open(latest["url"])
     finally:
         installing = False
+
+
+def carry_settings_to_appdata():
+    """Copy this copy's settings to %APPDATA%\\MediaRPC, where the installed 2.x reads
+    them. A different file already there is kept as <name>.pre-2.0.bak. Returns the
+    copied names."""
+    from . import config
+    src = config.settings_dir()
+    dst = config.APPDATA_DIR
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        return []   # already there
+    os.makedirs(dst, exist_ok=True)
+    copied = []
+    for name in config.CARRY_FILES:
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if not os.path.isfile(s):
+            continue
+        if os.path.isfile(d):
+            with open(s, "rb") as a, open(d, "rb") as b:
+                if a.read() == b.read():
+                    continue
+            bak = d + ".pre-2.0.bak"
+            if os.path.exists(bak):
+                os.remove(bak)
+            os.replace(d, bak)
+        shutil.copy2(s, d)
+        copied.append(name)
+    return copied
+
+
+def _drop_own_autostart():
+    """Remove the Start-with-Windows value if it points at THIS exe, so the old app
+    doesn't start next to 2.x when the installer's "Start with Windows" is unticked
+    (the installer writes the same value name again when it is ticked)."""
+    try:
+        import winreg
+        key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            cmd, _ = winreg.QueryValueEx(k, "MediaRPC")
+            m = re.match(r'\s*"([^"]+)"|\s*(\S+)', str(cmd))
+            exe = (m.group(1) or m.group(2)) if m else ""
+            if os.path.normcase(os.path.abspath(exe)) == os.path.normcase(os.path.abspath(sys.executable)):
+                winreg.DeleteValue(k, "MediaRPC")
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _hand_over_to_setup(setup_exe):
+    """1.x -> 2.x: carry settings, drop our autostart, start the installer, quit."""
+    from . import tray
+    copied = carry_settings_to_appdata()
+    rt.log(f"[Update] 2.x installer: carried {', '.join(copied) or 'nothing (already in AppData)'}")
+    if _drop_own_autostart():
+        rt.log("[Update] removed the 1.x Start-with-Windows entry (the installer adds its own)")
+    # Visible install (no /SILENT): the user sees the new app being installed and picks
+    # its options. Start it detached so it outlives us, then quit to free the port.
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen([setup_exe], creationflags=flags, close_fds=True, cwd=os.path.dirname(setup_exe))
+    rt.log(f"[Update] started the MediaRPC {latest['version']} installer; quitting 1.x")
+    tray.notify(f"Installing MediaRPC {latest['version']}. This version closes now; "
+                "you can delete the old MediaRPC.exe afterwards.")
+    time.sleep(1.5)   # let the notification show
+    tray.quit_app(rt.icon_ref, None)
 
 
 def _swap_and_restart(new_exe):
