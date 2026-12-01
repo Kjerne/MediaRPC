@@ -3,7 +3,7 @@ name: Windows build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v1.*"]   # 1.x (Python) only; 2.x releases come from the C++ workflow
   pull_request:
   workflow_dispatch:
 

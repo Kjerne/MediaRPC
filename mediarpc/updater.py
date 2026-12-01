@@ -1,6 +1,7 @@
 """Update check and one-click update from GitHub Releases (same scheme as F1DockTimers).
 
-* Check: GET https://api.github.com/repos/<repo>/releases/latest (public, no account).
+* Check: GET https://api.github.com/repos/<repo>/releases (public, no account) and take
+  the newest stable release, whether or not GitHub marks it "Latest".
   Once ~30 s after start and then daily, plus "Check for updates" in the tray.
 * Install (frozen exe only): download MediaRPC-<ver>.exe from the release, verify its
   SHA-256 against the digest GitHub publishes for the asset, then a small helper
@@ -28,8 +29,11 @@ import webbrowser
 from . import rt
 from .version import REPO, USER_AGENT, VERSION
 
-API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
-RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
+# The release list, not just "Latest": 2.0 is published without the Latest mark at
+# first (so 1.0.1 / 1.0.2, which only read Latest, step through 1.0.3), and 1.0.3+
+# still has to find it.
+API_RELEASES = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
+RELEASES_PAGE = f"https://github.com/{REPO}/releases"   # not /latest: 2.0 may not carry that mark
 CHECK_EVERY_S = 24 * 3600
 FIRST_CHECK_S = 30
 MAX_DOWNLOAD = 200 * 1024 * 1024
@@ -96,6 +100,21 @@ def pick_setup(release):
     return None
 
 
+def newest_release(releases, local=VERSION):
+    """The newest stable release newer than `local` from a /releases list, or None.
+    Drafts, pre-releases and tags that aren't plain x.y.z are skipped."""
+    best, best_ver = None, None
+    for rel in releases if isinstance(releases, list) else []:
+        if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+            continue
+        ver = parse_version(rel.get("tag_name"))
+        if ver is None or not is_newer(rel.get("tag_name"), local):
+            continue
+        if best_ver is None or ver > best_ver:
+            best, best_ver = rel, ver
+    return best
+
+
 def _headers():
     return {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"}
@@ -106,7 +125,7 @@ def check(manual=False):
     global latest
     from . import tray
     try:
-        r = rt.http.get(API_LATEST, headers=_headers(), timeout=15)
+        r = rt.http.get(API_RELEASES, headers=_headers(), timeout=15)
     except Exception as e:
         rt.log(f"[Update] check failed: {e}")
         if manual:
@@ -119,11 +138,11 @@ def check(manual=False):
                         else f"Couldn't reach GitHub ({r.status_code}).")
         return
     try:
-        data = r.json()
+        data = newest_release(r.json()) or {}
     except ValueError:
         data = {}
     tag = str(data.get("tag_name") or "")
-    if data.get("draft") or data.get("prerelease") or not is_newer(tag):
+    if not data or not is_newer(tag):
         latest = None
         if manual:
             tray.notify(f"You're up to date (v{VERSION}).")
