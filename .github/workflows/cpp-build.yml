@@ -111,12 +111,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.release.tag_name || github.ref_name }}
-          # Transition from 1.x: keep GitHub's "Latest" mark on 1.0.3 at first. 1.0.1 / 1.0.2
-          # only read Latest, so they update to 1.0.3, whose updater reads the release list,
-          # finds 2.x and hands over to the setup. 2.x reads the list too, so it finds its own
-          # updates either way. Flip this to true (or mark a 2.x release Latest by hand) once
-          # 1.x users have moved.
-          make_latest: false
+          make_latest: true   # 2.x releases are GitHub's "Latest"
           files: |
             CPort/build-installer/*-setup.exe
             CPort/build-installer/*-portable.zip
