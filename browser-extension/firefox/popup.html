@@ -11,6 +11,18 @@
     <span id="app-status" class="pill"><span class="dot"></span><span id="app-status-text">Checking…</span></span>
   </header>
 
+  <section id="presence" class="presence" hidden>
+    <span class="avatar-wrap">
+      <img id="avatar" class="avatar" alt="" width="28" height="28" hidden>
+      <span id="avatar-letter" class="avatar avatar-letter"></span>
+      <span class="status-dot"></span>
+    </span>
+    <span class="presence-text">
+      <span id="presence-name" class="presence-name"></span>
+      <span id="presence-line" class="presence-line"></span>
+    </span>
+  </section>
+
   <section id="now" class="card">
     <div class="label">Now</div>
     <div id="now-title" class="now-title">Nothing playing</div>
@@ -65,6 +77,7 @@
 
   <footer id="version"></footer>
 
+  <script src="compat.js"></script>
   <script src="settings.js"></script>
   <script src="popup.js"></script>
 </body>

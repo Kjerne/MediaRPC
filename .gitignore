@@ -22,3 +22,7 @@ Thumbs.db
 
 silage_auth.json
 mediarpc/build/
+
+# C++/Qt (2.x) build output
+CPort/build*/
+browser-extension/dist/

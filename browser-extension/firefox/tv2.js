@@ -135,7 +135,7 @@
 
   function send(payload) {
     try {
-      browser.runtime.sendMessage({ type: "netflix-state", payload });
+      browser.runtime.sendMessage({ type: "netflix-state", payload }).catch(() => {});
     } catch (_) {
       // Extension context may be unloading.
     }

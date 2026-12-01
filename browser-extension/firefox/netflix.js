@@ -137,7 +137,8 @@
   // Netflix's player overlay only renders the episode number (e.g. "E21") and
   // never the season. The season lives in Netflix's internal player state, which
   // a Firefox content script can reach through window.wrappedJSObject (page world,
-  // CSP-exempt). Resolve the current episode id to its {season, episode}.
+  // CSP-exempt); in Chrome / Edge netflix-page.js reads it from the page world.
+  // Resolve the current episode id to its {season, episode}.
   // Cache: resolving season only changes when the episode changes.
   let seCacheId = null;
   let seCacheVal = null;
@@ -145,7 +146,13 @@
   function getNetflixSeasonEpisode() {
     try {
       const w = window.wrappedJSObject;
-      if (!w || !w.netflix) {
+      if (!w) {
+        // Chrome / Edge: no wrappedJSObject. netflix-page.js runs in the page world
+        // and leaves the answer on <html data-mrpc-se="season|episode">.
+        const m = /^(\d+)\|(\d+)$/.exec(document.documentElement.getAttribute("data-mrpc-se") || "");
+        return m ? { season: Number(m[1]), episode: Number(m[2]) } : null;
+      }
+      if (!w.netflix) {
         return null;
       }
       const vp = w.netflix.appContext.state.playerApp.getState().videoPlayer;
@@ -199,7 +206,7 @@
 
   function send(payload) {
     try {
-      browser.runtime.sendMessage({ type: "netflix-state", payload });
+      browser.runtime.sendMessage({ type: "netflix-state", payload }).catch(() => {});
     } catch (_) {
       // The extension context may be unloading. Keep Netflix playback untouched.
     }

@@ -1,5 +1,15 @@
-// settings.js is loaded first (see manifest background.scripts) and provides
-// SETTINGS_KEY, SERVICES, mergeSettings, loadSettings, saveSettings, bridgeBase.
+// Firefox loads compat.js + settings.js first (manifest background.scripts).
+// Chrome runs this file as an MV3 service worker and pulls them in here.
+// settings.js provides SETTINGS_KEY, SERVICES, mergeSettings, loadSettings,
+// saveSettings, bridgeBase.
+if (typeof importScripts === "function" && typeof SETTINGS_KEY === "undefined") {
+  importScripts("compat.js", "settings.js");
+}
+
+// Chrome MV3 note: the service worker sleeps after ~30 s without events and all
+// state below is lost. That is fine: while a video plays the content script
+// messages every second, which keeps the worker awake, and when nothing plays
+// there is nothing to remember. The idle /status ping uses an alarm (below).
 
 const HEARTBEAT_MS = 5000;
 const STALE_AFTER_MS = 60 * 60 * 1000;
@@ -170,9 +180,10 @@ function updateBadge() {
     title = "MediaRPC - app not reachable";
   }
   try {
-    browser.browserAction.setBadgeText({ text });
-    browser.browserAction.setBadgeBackgroundColor({ color });
-    browser.browserAction.setTitle({ title });
+    const action = browser.action || browser.browserAction; // MV3 || MV2
+    action.setBadgeText({ text });
+    action.setBadgeBackgroundColor({ color });
+    action.setTitle({ title });
   } catch (_) {
     // browserAction unavailable (e.g. Android) - badge is cosmetic.
   }
@@ -280,16 +291,22 @@ function onState(payload, tabId) {
   }
 }
 
-browser.runtime.onMessage.addListener((message, sender) => {
+// Everything waits for the stored settings: in Chrome a message can wake the
+// service worker before they are loaded, and the defaults (not paused, every
+// service on) must never leak a presence the user switched off.
+browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message) {
     return;
   }
   if (message.type === "get-status") {
-    return getStatus();
+    // sendResponse + return true works in both browsers (Chrome ignores a
+    // returned promise).
+    settingsReady.then(getStatus).then(sendResponse, () => sendResponse(null));
+    return true;
   }
   if (message.type === "netflix-state") {
     const tabId = sender && sender.tab ? sender.tab.id : null;
-    onState(message.payload || { active: false }, tabId);
+    settingsReady.then(() => onState(message.payload || { active: false }, tabId));
   }
 });
 
@@ -325,7 +342,7 @@ browser.commands.onCommand.addListener(async (command) => {
   }
 });
 
-loadSettings().then((loaded) => {
+const settingsReady = loadSettings().then((loaded) => {
   settings = loaded;
   updateBadge();
 });
@@ -334,10 +351,31 @@ loadSettings().then((loaded) => {
 // Heartbeat
 // ---------------------------------------------------------------------------
 
+// Chrome: the worker is asleep when nothing plays, so setInterval below can't
+// ping. An alarm (30 s minimum in Chrome) wakes it for a /status ping so the app
+// still shows the extension as connected. Firefox has no "alarms" permission in
+// its manifest, so browser.alarms is undefined there and this is skipped.
+if (browser.alarms) {
+  // Each wake re-runs this file; re-creating the alarm would restart its clock.
+  browser.alarms.get("status-ping").then((a) => {
+    if (!a) browser.alarms.create("status-ping", { periodInMinutes: 0.5 });
+  });
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === "status-ping" && !(lastPayload && lastPayload.active)) {
+      settingsReady.then(fetchAppStatus);
+    }
+  });
+}
+
+let idleTicks = 0;
 setInterval(() => {
   if (!lastPayload || !lastPayload.active) {
+    // Idle: a light /status ping every 2nd tick (10 s) so the app can show the
+    // extension as connected even when nothing plays.
+    if (++idleTicks % 2 === 0) fetchAppStatus();
     return;
   }
+  idleTicks = 0;
 
   if (Date.now() - lastContentUpdate > STALE_AFTER_MS) {
     releaseOwner();

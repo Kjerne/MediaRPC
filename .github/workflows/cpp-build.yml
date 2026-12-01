@@ -1,0 +1,124 @@
+# Release workflow for MediaRPC 2.x (C++/Qt, in CPort/). Modelled on F1DockTimers'
+# .github/workflows/windows-build.yml. 1.x (Python) releases use windows-build.yml.
+#
+# Produces, on a release or a v* tag:
+#   MediaRPC-<version>-setup.exe   the Inno Setup installer (what the in-app updater installs)
+#   MediaRPC-<version>-portable.zip  the same app folder, zipped (no installer, no self-update)
+#   SHA256SUMS.txt                 checksums of the release files
+# The in-app updater only installs a release whose SHA256SUMS.txt also has SHA256SUMS.txt.sig, made
+# by the maintainer on their own PC after the release is published:
+#   powershell -ExecutionPolicy Bypass -File CPort\tools\sign-release.ps1 -Version <version> -Upload
+# The private release key never goes to CI.
+
+name: Windows build (C++)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v[2-9].*"]   # 2.x and later; v1.* tags are the Python workflow's
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write       # attach the builds to a release
+  id-token: write       # sign the build provenance (Sigstore, keyless)
+  attestations: write   # store that attestation on GitHub
+
+jobs:
+  build:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Qt 6.8.3 (MSVC 2022, 64-bit)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          arch: win64_msvc2022_64
+          dir: 'C:\'                      # C:\Qt\6.8.3\msvc2022_64, as in CPort\build.bat
+          archives: qtbase
+          modules: qtwebsockets           # Emby live feed (without it Emby falls back to polling)
+          cache: true
+      - uses: ilammy/msvc-dev-cmd@v1      # cl.exe and ninja on PATH (build.bat assumes VS Community)
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Read version
+        id: ver
+        run: |
+          $v = (Select-String -Path CPort\src\version.h -Pattern 'MRPC_VERSION_STR "([0-9.]+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          $tag = "${{ github.event.release.tag_name || github.ref_name }}"
+          if (("${{ github.event_name }}" -eq "release" -or "${{ github.ref_type }}" -eq "tag") -and $tag -ne "v$v") {
+            throw "Tag $tag does not match CPort/src/version.h ($v)"
+          }
+      - name: Build
+        working-directory: CPort
+        run: |
+          cmake -S . -B build-installer -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build build-installer
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+      - name: Package (app folder + setup)
+        run: ./CPort/installer/build-installer.ps1 -SkipBuild
+      - name: Portable zip
+        # The same app folder as the setup installs. Unzip anywhere and run MediaRPC.exe; a
+        # .env next to it makes it fully portable. Portable copies don't self-update (the tray's
+        # "Install update" opens the release page), only installed ones do.
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path CPort/build-installer/stage/MediaRPC -DestinationPath "CPort/build-installer/MediaRPC-$v-portable.zip" -Force
+      - name: Smoke test the app
+        run: |
+          $p = Start-Process CPort/build-installer/stage/MediaRPC/MediaRPC.exe -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) { throw "MediaRPC.exe exited early with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id
+      - name: Upload build
+        uses: actions/upload-artifact@v5
+        with:
+          name: MediaRPC-cpp-windows
+          path: |
+            CPort/build-installer/*-setup.exe
+            CPort/build-installer/*-portable.zip
+
+      # Release only: SHA256SUMS.txt (what the maintainer signs) and a signed statement from GitHub
+      # that these exact files were built by this workflow from this repository
+      # (verify with: gh attestation verify <file> --repo Kjerne/MediaRPC).
+      - name: Checksums
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        run: |
+          Get-ChildItem CPort/build-installer -File | Where-Object { $_.Name -match '-(setup\.exe|portable\.zip)$' } | Sort-Object Name |
+            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
+            Set-Content CPort/build-installer/SHA256SUMS.txt -Encoding ascii
+          Get-Content CPort/build-installer/SHA256SUMS.txt
+      - name: Build provenance attestation
+        id: attest
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            CPort/build-installer/*-setup.exe
+            CPort/build-installer/*-portable.zip
+      - name: Keep the attestation next to the files
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        run: Copy-Item "${{ steps.attest.outputs.bundle-path }}" CPort/build-installer/MediaRPC-attestation.sigstore.json
+      - name: Attach to the release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
+          # Transition from 1.x: keep GitHub's "Latest" mark on 1.0.3 at first. 1.0.1 / 1.0.2
+          # only read Latest, so they update to 1.0.3, whose updater reads the release list,
+          # finds 2.x and hands over to the setup. 2.x reads the list too, so it finds its own
+          # updates either way. Flip this to true (or mark a 2.x release Latest by hand) once
+          # 1.x users have moved.
+          make_latest: false
+          files: |
+            CPort/build-installer/*-setup.exe
+            CPort/build-installer/*-portable.zip
+            CPort/build-installer/SHA256SUMS.txt
+            CPort/build-installer/MediaRPC-attestation.sigstore.json

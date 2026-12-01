@@ -213,7 +213,7 @@
   function send(payload) {
     try {
       // Reuse the Netflix bridge channel; the tray app branches on "service".
-      browser.runtime.sendMessage({ type: "netflix-state", payload });
+      browser.runtime.sendMessage({ type: "netflix-state", payload }).catch(() => {});
     } catch (_) {
       // Extension context may be unloading; leave playback untouched.
     }
